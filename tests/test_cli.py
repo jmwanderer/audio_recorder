@@ -249,5 +249,25 @@ class TestInvalidThresholdIntegration(unittest.TestCase):
         self.assertIsNone(config["noise_threshold"])
 
 
+class TestMicHelpers(unittest.TestCase):
+    INFO = {"index": 1, "name": "USB Mic", "maxInputChannels": 2,
+            "defaultSampleRate": 44100}
+
+    def test_format_device_line_marks_current(self):
+        line = cli.format_device_line(self.INFO, 1)
+        self.assertIn("[*]", line)
+        self.assertIn("USB Mic", line)
+        self.assertIn("channels=2", line)
+        other = cli.format_device_line(self.INFO, None)
+        self.assertNotIn("[*]", other)
+
+    def test_apply_mic_choice_resets_threshold(self):
+        config = {"noise_threshold": 0.07, "input_device": None}
+        result = cli.apply_mic_choice(config, {"name": "USB Mic", "index": 1})
+        self.assertEqual(
+            result["input_device"], {"name": "USB Mic", "index": 1})
+        self.assertIsNone(result["noise_threshold"])
+
+
 if __name__ == "__main__":
     unittest.main()

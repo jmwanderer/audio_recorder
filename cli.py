@@ -329,9 +329,106 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
     return 0
 
 
+def format_device_line(info: dict, current_index: Optional[int]) -> str:
+    """One listing line; [*] marks the currently selected input."""
+    marker = "[*]" if info.get("index") == current_index else "   "
+    return "%s %d  %s  channels=%d  rate=%d" % (
+        marker,
+        info["index"],
+        info["name"],
+        int(info.get("maxInputChannels", 0)),
+        int(info.get("defaultSampleRate", 0)),
+    )
+
+
+def apply_mic_choice(config: dict, info: dict) -> dict:
+    """Persist a mic pick and invalidate the threshold from the old mic."""
+    config["input_device"] = {"name": info["name"], "index": info["index"]}
+    config["noise_threshold"] = None
+    return config
+
+
+def validate_device(audio, info: dict, config: dict) -> bool:
+    """Open and close a test stream at the configured format."""
+    pyaudio = importlib.import_module("pyaudio")
+    try:
+        stream = audio.open(
+            format=pyaudio.paInt16,
+            channels=int(config["channels"]),
+            rate=int(config["rate"]),
+            input=True,
+            frames_per_buffer=int(config["block_size"]),
+            input_device_index=info["index"],
+        )
+        stream.close()
+        return True
+    except (OSError, ValueError):
+        return False
+
+
 def cmd_mic(args: argparse.Namespace) -> int:
-    print("not implemented")
-    return 1
+    """List input devices, validate the pick, persist it, restart service."""
+    message = check_pyaudio()
+    if message is not None:
+        print(message)
+        return 1
+
+    pyaudio = importlib.import_module("pyaudio")
+    audio = pyaudio.PyAudio()
+    try:
+        config = settings.load_settings(
+            settings_file=settings.SETTINGS_FILE, data_dir=settings.DATA_DIR)
+        devices = [
+            audio.get_device_info_by_index(i)
+            for i in range(audio.get_device_count())
+            if audio.get_device_info_by_index(i)["maxInputChannels"] > 0
+        ]
+        current = settings.resolve_input_device(
+            [{"index": d["index"], "name": d["name"]} for d in devices],
+            config["input_device"])
+
+        print("Input devices:")
+        for device in devices:
+            print(format_device_line(device, current))
+        print("Current: %s" % (
+            "system default" if current is None else str(current)))
+
+        while True:
+            try:
+                answer = input("Device index to use (q to quit): ").strip()
+            except (EOFError, KeyboardInterrupt):
+                print("\nAborted; no changes.")
+                return 1
+            if answer.lower() == "q":
+                print("Aborted; no changes.")
+                return 1
+            try:
+                index = int(answer)
+            except ValueError:
+                print("Enter a device index or q.")
+                continue
+            chosen = next((d for d in devices if d["index"] == index), None)
+            if chosen is None:
+                print("No input device with that index.")
+                continue
+            if not validate_device(audio, chosen, config):
+                print("Could not open that device; choose another.")
+                continue
+            config = apply_mic_choice(config, chosen)
+            settings.save_settings(
+                config, settings_file=settings.SETTINGS_FILE)
+            print(
+                "Saved %s. The noise threshold resets and auto-calibration "
+                "runs on the next start." % chosen["name"])
+            break
+    finally:
+        audio.terminate()
+
+    if service_active():
+        print("Restarting the %s service..." % UNIT_NAME)
+        stop_service()
+        start_service()
+    return 0
 
 
 def main(argv: Optional[List[str]] = None) -> int:
