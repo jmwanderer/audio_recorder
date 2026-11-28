@@ -1,25 +1,32 @@
 # AGENTS.md
 
-Sound-activated audio recorder for Raspberry Pi: a few standalone Python scripts plus systemd units. There is no package, test suite, lint/typecheck config, or CI.
+Sound-activated audio recorder for Raspberry Pi: a CLI (`cli.py`), a settings
+module (`settings.py` + `settings.json`), the recording engine
+(`auto_record.py`), a manually installed web UI, and systemd units. There is
+no package or lint/typecheck config; there is a stdlib test suite.
 
 ## Setup and commands
 
 - `python3 -m venv venv && source venv/bin/activate && pip install -r requirements.txt`
 - PyAudio needs system PortAudio first: `sudo apt install portaudio19-dev` (Pi/Linux) or `brew install portaudio` (macOS). Plain `pip install pyaudio` fails without it.
-- Recorder: `python auto_record.py [debug] [calibrate | disabled]`. `debug` adds stdout logging; `calibrate` runs interactive threshold capture and exits.
-- Web UI: `python web_server.py` then open http://localhost:3000.
+- Recorder CLI: `python cli.py [run [--debug] [--enabled | --disabled] | setup | uninstall | calibrate | mic]`. `run` is what the generated systemd unit launches; `setup` installs and starts it.
+- Web UI: `python web_server.py` then open http://localhost:3000. It is installed and started manually; `auto_record_server.service` is untouched by the CLI.
 - WAV analysis: `python -i wav2csv.py data/<file>.wav`; requires `numpy` and `matplotlib`, which are not in `requirements.txt`.
-- No test command exists. Verify with `python3 -m py_compile *.py` plus a manual run. The recorder and `record.py`/`play.py` need audio hardware; `web_server.py` and `wav2csv.py` do not.
+- Tests: `python3 -m unittest discover -s tests -t . -v`. PyAudio-dependent tests skip when PyAudio is unavailable, so the suite runs on any machine. For a compile check: `python3 -m py_compile settings.py cli.py auto_record.py web_server.py wav2csv.py record.py play.py`.
 - Code targets Python 3.9: use `typing.Union`/`Optional` rather than `X | Y` annotations (see commit 91ba461).
 
 ## Gotchas
 
-- Run from the repo root. `data/`, log files, and `main.html` (`Jinja2Templates(directory=".")`) are all resolved relative to the current directory.
-- `web_server.py` and `wav2csv.py` import `auto_record`, so PyAudio/PortAudio must be importable even for non-recording use.
-- `web_server.py` does not create `data/`; without it the home page raises `FileNotFoundError`. Run the recorder once or `mkdir data` first.
-- Recorder and web server coordinate only through files: the existence of `data/record` enables recording, and `data/calibrated` overrides the default `0.1` noise threshold.
+- Paths are script-relative through `settings.BASE_DIR`, so the CLI, engine and tests work from any directory. Exception: `web_server.py` still uses `Jinja2Templates(directory=".")`, so run it from the repo root and `main.html` resolves there.
+- `settings.json` next to the scripts is the single config source. Delete it to return to defaults. Saves are atomic (temp file + `os.replace`); a corrupt file loads defaults with a warning.
+- The `first_run` key in `settings.json` is internal: the first `run` consumes it to create `data/record` (recording enabled). After that, bare `run` never touches the enable marker, so the web UI's toggle survives reboots and the `mic`/`calibrate` restarts.
+- `data/calibrated` is legacy: `load_settings` adopts its value once when no threshold is stored, then the file is ignored. New thresholds live in `settings.json`.
+- Recorder and web server coordinate only through files: the existence of `data/record` enables recording. The web server still does not create `data/`; run the recorder once or `mkdir data` before serving.
 - Recordings are written as `data/<name>.tmp` and renamed to `.wav` + `.json` only when closed and at least 2 seconds long; shorter ones are deleted. The web list is built from the `.json` files, not the WAVs.
-- The `auto_record.py` module docstring is stale (0.25 s trigger / 5 s stop / 0.5 s buffer). Actual behavior: 2 of the last 3 blocks trigger recording (~0.125 s), 10 s of silence stops, at most 2 s of trailing silence is written, and listening buffers 1 s. Trust the constants.
+- The microphone is stored in `settings.json` as `{"name", "index"}` and resolved name-first, index second, system default last (`settings.resolve_input_device`). `cli.py mic` resets `noise_threshold` to `null` because thresholds are per-device.
+- Auto-calibration runs at recorder start when `noise_threshold` is null: about 2 s of baseline, threshold = `max(5 * baseline, default_noise_threshold)`.
+- `wav2csv.py` imports `auto_record`, so PyAudio must be importable for analysis. `web_server.py` now imports only `settings`, so it no longer needs PyAudio.
 - `wav2csv.write_array(filename, array)` ignores `filename` and writes to global `filename_csv`, so it only works through the CLI path.
-- No `.gitignore` exists: never commit `venv/`, `data/`, `*.log`, `auto_record_log.txt`, `output.wav`, or `*.wav.csv`.
-- The systemd units hardcode `User=pi` and `WorkingDirectory=/home/pi/smon`; edit them before installing (install steps are in the README).
+- The recorder unit is generated by `cli.py setup` into `/etc/systemd/system/` (legacy `/lib` unit removed if present). The old checked-in `auto_record.service` is gone. `auto_record_server.service` still hardcodes `User=pi` and `WorkingDirectory=/home/pi/smon`; edit it before installing manually.
+- The engine logs to `auto_record_log.txt` next to the scripts (rotating); `run --debug` adds stdout and DEBUG level. Under systemd, `journalctl -u auto_record` shows stdout.
+- No `.gitignore` exists: never commit `venv/`, `data/`, `__pycache__/`, `*.log`, `auto_record_log.txt`, `output.wav`, or `*.wav.csv`.
