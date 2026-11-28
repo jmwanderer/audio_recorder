@@ -20,7 +20,7 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 import uvicorn
 
-import auto_record
+import settings
 
 # Initialize fast api and logging
 app = FastAPI()
@@ -35,10 +35,10 @@ def get_file_list():
     """
     result = []
     logger.debug("get file list")
-    entries = os.listdir(auto_record.DATA_DIR)
+    entries = os.listdir(settings.DATA_DIR)
     for entry in entries:
         if entry.endswith(".json"):
-            path = os.path.join(auto_record.DATA_DIR, entry)
+            path = os.path.join(settings.DATA_DIR, entry)
             f = open(path, 'r')
             info = json.loads(f.read())
             f.close()
@@ -64,14 +64,14 @@ def get_record_setting() -> bool:
     """
     Return TRUE if recording
     """
-    path = os.path.join(auto_record.DATA_DIR, auto_record.RECORD_ENABLED_FILE)
+    path = os.path.join(settings.DATA_DIR, settings.RECORD_ENABLED_FILE)
     return os.path.isfile(path)
 
 def set_record_setting(recording: bool):
     """
     Set the recording status
     """
-    path = os.path.join(auto_record.DATA_DIR, auto_record.RECORD_ENABLED_FILE)
+    path = os.path.join(settings.DATA_DIR, settings.RECORD_ENABLED_FILE)
     if recording:
         f = open(path, 'w')
         f.close()
@@ -101,7 +101,7 @@ def read_file(filename, request: Request):
     """
     entry = lookup_file(filename)
     if entry is not None:
-        path = os.path.join(auto_record.DATA_DIR, entry["sound_file"])
+        path = os.path.join(settings.DATA_DIR, entry["sound_file"])
         with open(path, 'rb') as file:
             data = file.read()
             return Response(content=data, media_type='audio/wav')
@@ -129,8 +129,8 @@ def post_file(filename: str, action: Annotated[str, Form()]):
     entry = lookup_file(filename)
     if entry is None:
         raise HTTPException(status_code=404)
-    sound_file_path = os.path.join(auto_record.DATA_DIR, entry["sound_file"])
-    json_file_path = os.path.join(auto_record.DATA_DIR, entry["json_file"])
+    sound_file_path = os.path.join(settings.DATA_DIR, entry["sound_file"])
+    json_file_path = os.path.join(settings.DATA_DIR, entry["json_file"])
 
     if action == "delete":
         logger.info(f"delete {filename}")

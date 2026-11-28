@@ -1,62 +1,41 @@
-"""
-Monitor the default audio input and record active sounds. 
-Trigger recording on 0.25 sec of sound, stop recording after 5s of silence.
-Silence is a sustained noise level that does not meet the defined threshold.
+"""Monitor an audio input and record active sounds.
 
-Generate seperate WAVE files for each active recording.
-Timestamps are encoded into the file name.
-Record 2 channel 16bit 8khz sampling.
+Recording starts when 2 of the last 3 audio blocks exceed the noise
+threshold, and stops after 10 seconds of silence. At most 2 seconds of
+trailing silence are written; listening keeps 1 second buffered.
+
+Each recording becomes its own WAVE file with the timestamp in the name
+(8 kHz, 16-bit, stereo by default). Tunables live in settings.json; see
+settings.py.
 
 Support:
-    - interactive calibration
-    - start up with recording disabled
-    - run with debug statements
-
-2 states:
-- listening: wait to detect sufficient noise to start recording
-buffer .5 sec of silence to include in a recording
-When a burst noise is detected, transition to recording
-
-- recording: record audio, detect 10 seconds of silence to stop recording
-write a maximum of 1s of silence at the end of the recording
-(this means buffer up to 9 sec of silence while detecting end of recording)
+    - baseline auto-calibration when no threshold is stored
+    - interactive calibration via the CLI
+    - choosing the input device by name via the CLI
 """
 
-import wave
+import collections
+import copy
 import datetime
-import math
-import struct
-import os
 import json
-import sys
 import logging
 import logging.config
-import collections
+import math
+import os
+import struct
+import wave
+from typing import Optional
+
 import pyaudio
 
+import settings
 
-DATA_DIR = "data"               # Directory for output files
-RECORD_ENABLED_FILE = "record"  # File existance enables / disables recording
-CALIBRATION_FILE = "calibrated" # Noise threshold for calibration
-RATE = 8000                     # 8 KZ sampling - 8000 samples per second
-BLOCK_SIZE = 500                # Default read size - 16 blocks per second
-FORMAT = pyaudio.paInt16        # LE 16 bit, a common format
-CHANNELS = 2                    # 2 channel sterio is a comon format
-
-# Number of blocks of silence to trigger recording stop - 10 seconds
-SILENCE_TRIGGER_DURATION = 10 * RATE/BLOCK_SIZE  
-
-# Number of blocks of silence to write before pausing - 2 seconds
-SILENCE_WRITE_DURATION = 2 * RATE/BLOCK_SIZE        
-
-# Number of blocks of silence to keep in listening mode - 1
-SILENCE_LISTEN_DURATION = RATE/BLOCK_SIZE    
-
-# Default threshold for noise/silence normalized to 1.0
-DEFAULT_NOISE_THRESHOLD=0.1    
+# Internal encoding assumption, not a user setting: LE 16-bit samples.
+FORMAT = pyaudio.paInt16
 
 # Logging object
 logger = logging.getLogger('auto_record')
+
 
 def calc_rms(samples: list[float]) -> float:
     """
@@ -68,15 +47,15 @@ def calc_rms(samples: list[float]) -> float:
     sum_squares = 0.0
     # iterate over the block.
     for sample in samples:
-       sum_squares += sample*sample
+        sum_squares += sample*sample
 
-    return math.sqrt( sum_squares / len(samples) )
+    return math.sqrt(sum_squares / len(samples))
 
 
 class AudioDataBlock:
     """
     Represents a block of audio data. Audio data is a set of frames, where
-    each frame is a set of samples from a set of channels. 
+    each frame is a set of samples from a set of channels.
 
     The data is decoded into normalized samples and the volume of the data block
     is computed for later usage.
@@ -87,10 +66,11 @@ class AudioDataBlock:
 
     Enhancement: add awareness of encoding and number of channels.
     """
+
     def __init__(self, data: bytes):
-        self.data : bytes = data
-        self.samples : list[float] = self.unpack_data()
-        self.volume : float = calc_rms(self.samples)
+        self.data: bytes = data
+        self.samples: list[float] = self.unpack_data()
+        self.volume: float = calc_rms(self.samples)
 
     def is_noisy(self, threshold: float) -> bool:
         """
@@ -100,90 +80,101 @@ class AudioDataBlock:
 
     def unpack_data(self) -> list[float]:
         """
-        Unpack data encoded as 2 bytes per value. 
+        Unpack data encoded as 2 bytes per value.
         Result value is a signed short int. Normalized to 1.0
         """
         # Convert the string of bytes into a list of 16 bit (short) samples
         # Normalize to 1.0
         count = len(self.data) // 2
-        format = "<%dh"%(count)
-        shorts = struct.unpack( format, self.data )
+        format = "<%dh" % (count)
+        shorts = struct.unpack(format, self.data)
 
-        # sample is a signed short in +/- 32768. 
+        # sample is a signed short in +/- 32768.
         # normalize it to 1.0
         SHORT_NORMALIZE = (1.0/32768.0)
-        return [ float(v) * SHORT_NORMALIZE for v in shorts]
+        return [float(v) * SHORT_NORMALIZE for v in shorts]
 
-    
+
 class AutoRecordSession:
     """
     An active audio monitoring session.
     """
-    def __init__(self):
-        self.audio: pyaudio.PyAudio = pyaudio.PyAudio()          # Provides the audio input stream
+
+    def __init__(self, config: Optional[dict] = None):
+        self.config = config if config is not None else settings.load_settings()
+
+        self.audio: pyaudio.PyAudio = pyaudio.PyAudio()  # Provides the audio input stream
         self.out_file = None                    # Open file for writing, if any
         self.open_time = None                   # datetime.datetime of recording start (within a few seconds)
         self.out_file_name = None               # Open file for writing, if any
         self.in_stream = None                   # PyAudio input stream
         self.is_recording = False               # Listening or Recording
         self.silence_count = 0                  # Count number of seqential silent blocks read
-        self.noise_threashold = DEFAULT_NOISE_THRESHOLD
+
+        # Tunables from settings.json
+        self.rate = int(self.config["rate"])
+        self.channels = int(self.config["channels"])
+        self.block_size = int(self.config["block_size"])
+        self.noise_threshold = settings.normalize_threshold(
+            self.config["noise_threshold"])
+
+        # Number of blocks of silence to trigger recording stop
+        self.silence_trigger_duration = (
+            self.config["silence_stop_seconds"] * self.rate / self.block_size)
+
+        # Number of blocks of silence to write before pausing
+        self.silence_write_duration = (
+            self.config["silence_write_seconds"] * self.rate / self.block_size)
+
+        # Number of blocks of silence to keep in listening mode
+        self.silence_listen_duration = (
+            self.config["listen_buffer_seconds"] * self.rate / self.block_size)
 
         # Buffered data
         self.data_queue: collections.deque[AudioDataBlock] = collections.deque()
 
-    def start_session(self, enabled: bool):
+    def start_session(self) -> None:
+        """
+        Create the data directory and open the input stream.
+
+        The stored microphone is resolved name first, index second, system
+        default last.
+        """
         # Ensure data directory exists
         try:
-            os.mkdir(DATA_DIR)
+            os.mkdir(settings.DATA_DIR)
         except FileExistsError:
             pass
 
-        if os.path.isfile(self.calibration_file()):
-            file = open(self.calibration_file(), 'r')
-            value = file.read()
-            file.close()
-            value = float(value)
-            if value > 0:
-                logger.info("Setting threshold to %f" % value)
-                self.noise_threashold = value
-
-        # Initialize enabled status
-        path = os.path.join(DATA_DIR, RECORD_ENABLED_FILE)
-        if enabled:
-            f = open(path,'w')
-            f.close()
-        else:
-            try:
-                os.remove(path)
-            except FileNotFoundError:
-                pass
-
-        logger.info("Default device:")
-        info = self.audio.get_default_input_device_info()
-        logger.info(
-            "index: %d, name: %s, max input channels: %d, default sample rate: %d",
-            info['index'], 
-            info['name'], 
-            info['maxInputChannels'],
-            info['defaultSampleRate'])
-
+        devices = []
         logger.info("All devices:")
         for i in range(self.audio.get_device_count()):
             info = self.audio.get_device_info_by_index(i)
             logger.info(
                 "index: %d, name: %s, max input channels: %d, default sample rate: %d",
-                info['index'], 
-                info['name'], 
+                info['index'],
+                info['name'],
                 info['maxInputChannels'],
                 info['defaultSampleRate'])
+            if info['maxInputChannels'] > 0:
+                devices.append({"index": info['index'], "name": info['name']})
+
+        index = settings.resolve_input_device(devices, self.config["input_device"])
+        if index is None:
+            logger.info("Using the system default input device")
+        else:
+            stored = self.config["input_device"] or {}
+            logger.info("Using input device index %d (%s)",
+                        index, stored.get("name"))
 
         logger.info("Opening audio stream")
-        self.in_stream = self.audio.open(format=FORMAT,
-                channels=CHANNELS,
-                rate=RATE,
-                input=True,
-                frames_per_buffer=BLOCK_SIZE)
+        self.in_stream = self.audio.open(
+            format=FORMAT,
+            channels=self.channels,
+            rate=self.rate,
+            input=True,
+            frames_per_buffer=self.block_size,
+            input_device_index=index)
         logger.info("Audio stream open")
 
     def cleanup_session(self):
@@ -196,16 +187,16 @@ class AutoRecordSession:
             self.in_stream = None
         self.audio.terminate()
 
-    def run(self, enabled: bool):
+    def run(self) -> None:
         """
-        Main loop for script. 
+        Main loop for script.
         Runs listening and recording functions.
         """
-        self.start_session(enabled)
+        self.start_session()
         try:
             while self.in_stream is not None:
                 # Read a block of audio
-                data = self.in_stream.read(BLOCK_SIZE)
+                data = self.in_stream.read(self.block_size)
 
                 # if we are not enabled for recording, ensure any
                 # in process recording is completed and the buffer is empty
@@ -244,14 +235,14 @@ class AutoRecordSession:
         self.is_recording = False
         self.ensure_close_file()
         # Ensure no extra data is buffered
-        while len(self.data_queue) > SILENCE_LISTEN_DURATION:
+        while len(self.data_queue) > self.silence_listen_duration:
             self.data_queue.popleft()
 
     def run_listen_logic(self) -> None:
         """
         Detect start of recording.
 
-        Uses count of silent blocks and the noise_start_candidate block index 
+        Uses count of silent blocks and the noise_start_candidate block index
         to potentially set the mode to RECORD.
 
         Assumed: mode == LISTEN
@@ -261,7 +252,7 @@ class AutoRecordSession:
             # Check if noise threashold exceeded
             count = 0
             for index in range(-1, -4, -1):
-                if self.data_queue[index].is_noisy(self.noise_threashold):
+                if self.data_queue[index].is_noisy(self.noise_threshold):
                     count += 1
             if count >= 2:
                 # Trigger recording
@@ -269,13 +260,13 @@ class AutoRecordSession:
 
         # Discard frames that will never be recorded
         if not self.is_recording:
-            while len(self.data_queue) > SILENCE_LISTEN_DURATION:
+            while len(self.data_queue) > self.silence_listen_duration:
                 self.data_queue.popleft()
 
     def run_record_logic(self) -> None:
         """
         Detect write pause and end of recording.
-        
+
         Use the count of silent blocks to set / clear silence pause
         and potentially change the mode to LISTEN
 
@@ -285,20 +276,20 @@ class AutoRecordSession:
             block = self.data_queue.popleft()
 
             # Count consective silent frames
-            if block.is_noisy(self.noise_threashold):
+            if block.is_noisy(self.noise_threshold):
                 logger.debug("found noise: %f" % block.volume)
                 self.silence_count = 0
             else:
                 self.silence_count += 1
 
             # Write buffer if we have not seen the limit of silent frames.
-            if self.silence_count < SILENCE_WRITE_DURATION:
+            if self.silence_count < self.silence_write_duration:
                 # Write buffer
                 if self.out_file is not None:
                     self.out_file.writeframes(block.data)
 
             # Stop recoording if we have exceeded the wait duration for more noise
-            if self.silence_count > SILENCE_TRIGGER_DURATION:
+            if self.silence_count > self.silence_trigger_duration:
                 # Long silence, stop recording
                 self.stop_recording()
                 self.report_status("stopped recording due to silence")
@@ -308,7 +299,7 @@ class AutoRecordSession:
         Check if recording is enabled and handle
         case where we need to complete an inprocess recording.
         """
-        path = os.path.join(DATA_DIR, RECORD_ENABLED_FILE)
+        path = os.path.join(settings.DATA_DIR, settings.RECORD_ENABLED_FILE)
         enabled = os.path.isfile(path)
         if not enabled:
             if self.is_recording:
@@ -317,31 +308,24 @@ class AutoRecordSession:
                 self.report_status("stopped recording on disable")
         return enabled
 
-    def calibration_file(self) -> str:
-        """
-        Return the path to the calibration file that holds the threadhold value.
-        (If it exists)
-        """
-        return os.path.join(DATA_DIR, CALIBRATION_FILE)
-
     def ensure_open_file(self) -> None:
         """
         Open a WAV file for output if it is not already open
         """
         if self.out_file is not None:
             return
-        
+
         now = datetime.datetime.now()
         self.open_time = now
         self.out_file_name = "%04d-%02d-%02d_%02d_%02d_%02d" % (
             now.year, now.month, now.day, now.hour, now.minute, now.second
-        ) 
+        )
 
-        path = os.path.join(DATA_DIR, "%s.tmp" % self.out_file_name)
+        path = os.path.join(settings.DATA_DIR, "%s.tmp" % self.out_file_name)
         self.out_file = wave.open(path, 'wb')
-        self.out_file.setnchannels(CHANNELS)
+        self.out_file.setnchannels(self.channels)
         self.out_file.setsampwidth(self.audio.get_sample_size(FORMAT))
-        self.out_file.setframerate(RATE)
+        self.out_file.setframerate(self.rate)
 
     def ensure_close_file(self) -> None:
         """
@@ -361,17 +345,17 @@ class AutoRecordSession:
 
         logger.info(f"Closing file {wav_name}")
 
-        path_tmp = os.path.join(DATA_DIR, tmp_name)
-        path_wav = os.path.join(DATA_DIR, wav_name)
-        path_json = os.path.join(DATA_DIR, json_name)
+        path_tmp = os.path.join(settings.DATA_DIR, tmp_name)
+        path_wav = os.path.join(settings.DATA_DIR, wav_name)
+        path_json = os.path.join(settings.DATA_DIR, json_name)
 
-        recording_length = int(self.out_file.getnframes() / RATE)
+        recording_length = int(self.out_file.getnframes() / self.rate)
 
         info = {"sound_file": wav_name,
                 "basename": self.out_file_name,
                 "json_file": json_name,
                 "timestamp": self.open_time.isoformat(),
-                "length": recording_length }
+                "length": recording_length}
 
         # Capture files that are 2 seconds or longer
         if recording_length >= 2:
@@ -385,12 +369,15 @@ class AutoRecordSession:
         self.out_file_name = None
         self.open_time = None
 
-    def calibrate(self):
+    def calibrate(self) -> None:
         """
-        Run an interactive calibration to generate a noise threshold level.
-        Write out result in the data/calibrated file.
+        Run an interactive calibration to update the noise threshold.
+
+        Opens the configured input device. The threshold is written to
+        settings.json only when calibration completes; an interrupted run
+        leaves the current threshold unchanged.
         """
-        self.start_session(False)
+        self.start_session()
 
         # State constants
         BASELINE = 0
@@ -408,22 +395,22 @@ class AutoRecordSession:
         # Process:
         # 1. Establish baseline of background noise
         # 2. Wait for a significantly louder noise
-        # 3. Average the next 1 second of audio to calculate a threshold value
+        # 3. Average the next 1/4 second of audio to calculate a threshold value
 
         try:
             print("\n\nAudio Level Calibration")
             print("Establishing a baseline...")
             while self.in_stream is not None and state != DONE:
-                # Read a block 
-                data = self.in_stream.read(BLOCK_SIZE)
+                # Read a block
+                data = self.in_stream.read(self.block_size)
                 block = AudioDataBlock(data)
 
                 # Process audio block accordin to the curren state
                 if state == BASELINE:
                     # Establish a baseline
-                    block_count +=1
+                    block_count += 1
                     total += block.volume
-                    if block_count == RATE/BLOCK_SIZE:
+                    if block_count == self.rate / self.block_size:
                         # 1s to establish baseline
                         baseline = total / block_count
                         print("Baseline volume: %f" % baseline)
@@ -442,19 +429,22 @@ class AutoRecordSession:
                     print("collect: %f" % block.volume)
                     total += block.volume
                     block_count += 1
-                    if block_count == RATE * 0.25 / BLOCK_SIZE:
-                        # 1s to establish trigger level
+                    if block_count == self.rate * 0.25 / self.block_size:
+                        # 1/4s to establish trigger level
                         threshold = total / block_count
                         state = DONE
 
-            file = open(self.calibration_file(), 'w')
-            file.write(str(threshold))
-            file.close()
-            print("Calibration value saved: %f" % threshold)
+            if state == DONE:
+                config = settings.load_settings()
+                config["noise_threshold"] = threshold
+                settings.save_settings(config)
+                print("Calibration value saved: %f" % threshold)
+            else:
+                print("Calibration cancelled; threshold unchanged")
 
         except KeyboardInterrupt:
-            # Catch ^C to ensure we cleanup (not strictly necessary)
-            pass
+            # Catch ^C to ensure we cleanup and keep the old threshold
+            print("Calibration cancelled; threshold unchanged")
         self.cleanup_session()
 
     def report_status(self, msg: str) -> None:
@@ -483,7 +473,7 @@ LOGGING_CONFIG = {
         'default': {
             'formatter': 'standard',
             'class': 'logging.handlers.RotatingFileHandler',
-            'filename': 'auto_record_log.txt'
+            'filename': os.path.join(settings.BASE_DIR, 'auto_record_log.txt')
         },
         'stream': {
             'formatter': 'standard',
@@ -493,35 +483,20 @@ LOGGING_CONFIG = {
     },
     'loggers': {
         'auto_record': {
-           'handlers': [ 'default' ],
-           'level' : 'INFO',
+            'handlers': ['default'],
+            'level': 'INFO',
         }
     }
 }
 
-if __name__ == "__main__":
-    # Handle debug argument
-    if 'debug' in sys.argv:
-        # Log to stream in debug mode
-        LOGGING_CONFIG['loggers']['auto_record']['handlers'].append('stream')
-        logging.config.dictConfig(LOGGING_CONFIG)
+
+def configure_logging(debug: bool) -> None:
+    """
+    Configure engine logging. Debug mode adds stdout output at DEBUG level.
+    """
+    config = copy.deepcopy(LOGGING_CONFIG)
+    if debug:
+        config['loggers']['auto_record']['handlers'].append('stream')
+    logging.config.dictConfig(config)
+    if debug:
         logger.setLevel(logging.DEBUG)
-        sys.argv.remove('debug')
-    else:
-        logging.config.dictConfig(LOGGING_CONFIG)
-
-    logger.info("Starting session...")
-    session = AutoRecordSession()
-    enabled = True
-    if len(sys.argv) > 1:
-        if sys.argv[1].lower() == "calibrate":
-            session.calibrate()
-            sys.exit(0)
-        elif sys.argv[1].lower() == "disabled":
-            enabled = False
-        else:
-            print("usage: [debug] [calibrate | disabled]")
-            sys.exit(-1)
-
-    # Run the recording
-    session.run(enabled)
