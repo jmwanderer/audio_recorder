@@ -56,6 +56,51 @@ def normalize_threshold(value: Any) -> Optional[float]:
     return None
 
 
+def _positive_int(value: Any, default: int, key: str) -> int:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        number = 0
+    if number <= 0:
+        logger.warning("Invalid %s (%r); using %r", key, value, default)
+        return default
+    return number
+
+
+def _positive_float(value: Any, default: float, key: str) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        number = 0.0
+    if number <= 0:
+        logger.warning("Invalid %s (%r); using %r", key, value, default)
+        return default
+    return number
+
+
+def normalize_config(config: dict) -> dict:
+    """Validate the user-editable values, falling back per key to defaults."""
+    result = dict(config)
+    for key in ("rate", "channels", "block_size"):
+        result[key] = _positive_int(result[key], DEFAULTS[key], key)
+    for key in ("silence_stop_seconds", "silence_write_seconds",
+                "listen_buffer_seconds", "default_noise_threshold"):
+        result[key] = _positive_float(result[key], DEFAULTS[key], key)
+    device = result["input_device"]
+    if device is not None:
+        valid = (
+            isinstance(device, dict)
+            and isinstance(device.get("name"), str)
+            and bool(device.get("name"))
+            and isinstance(device.get("index"), int)
+        )
+        if not valid:
+            logger.warning(
+                "Invalid input_device (%r); using the system default", device)
+            result["input_device"] = None
+    return result
+
+
 def legacy_threshold(data_dir: str = DATA_DIR) -> Optional[float]:
     """Read the pre-rework data/calibrated value, if it holds a positive float."""
     path = os.path.join(data_dir, LEGACY_CALIBRATION_FILE)
@@ -87,21 +132,42 @@ def load_settings(settings_file: str = SETTINGS_FILE,
                 "Could not read %s (%s); using defaults", settings_file, error)
             stored = {}
 
-    config = merge_defaults(stored)
+    config = normalize_config(merge_defaults(stored))
     config["noise_threshold"] = normalize_threshold(config["noise_threshold"])
     if config["noise_threshold"] is None:
         legacy = legacy_threshold(data_dir)
         if legacy is not None:
             config["noise_threshold"] = legacy
+            # Persist the adopted value before consuming the source so a
+            # crash cannot lose it, then retire data/calibrated for good.
+            try:
+                save_settings(config, settings_file=settings_file)
+            except OSError as error:
+                logger.warning(
+                    "Could not persist migrated calibration (%s)", error)
+            else:
+                _consume_legacy_calibration(data_dir)
     return config
 
 
+def _consume_legacy_calibration(data_dir: str) -> None:
+    """Rename the adopted legacy calibration file so it is never read again."""
+    source = os.path.join(data_dir, LEGACY_CALIBRATION_FILE)
+    target = source + ".migrated"
+    try:
+        os.replace(source, target)
+    except OSError as error:
+        logger.warning("Could not mark %s as migrated (%s)", source, error)
+
+
 def save_settings(config: dict, settings_file: str = SETTINGS_FILE) -> None:
-    """Write settings atomically: temp file, then os.replace."""
+    """Write settings atomically and durably: temp file, fsync, os.replace."""
     tmp = settings_file + ".tmp"
     with open(tmp, "w") as file:
         json.dump(config, file, indent=2)
         file.write("\n")
+        file.flush()
+        os.fsync(file.fileno())
     try:
         os.replace(tmp, settings_file)
     except OSError:
@@ -110,6 +176,16 @@ def save_settings(config: dict, settings_file: str = SETTINGS_FILE) -> None:
         except OSError:
             pass
         raise
+    # Make the rename durable too (best effort; some filesystems refuse).
+    try:
+        dir_fd = os.open(
+            os.path.dirname(os.path.abspath(settings_file)), os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
 
 
 def resolve_input_device(devices: List[dict],

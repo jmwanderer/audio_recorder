@@ -22,6 +22,7 @@ import logging
 import logging.config
 import math
 import os
+import signal
 import struct
 import wave
 from typing import Optional
@@ -110,6 +111,7 @@ class AutoRecordSession:
         self.in_stream = None                   # PyAudio input stream
         self.is_recording = False               # Listening or Recording
         self.silence_count = 0                  # Count number of seqential silent blocks read
+        self.shutdown_requested = False         # Set by the SIGTERM handler
 
         # Tunables from settings.json
         self.rate = int(self.config["rate"])
@@ -229,7 +231,12 @@ class AutoRecordSession:
             # First start or post-mic-change restart: derive a threshold.
             self.auto_calibrate()
         try:
-            while self.in_stream is not None:
+            signal.signal(signal.SIGTERM, self._request_shutdown)
+        except (ValueError, AttributeError):
+            # Not available outside the main thread or on odd platforms.
+            pass
+        try:
+            while self.in_stream is not None and not self.shutdown_requested:
                 # Read a block of audio
                 data = self.in_stream.read(self.block_size)
 
@@ -249,10 +256,19 @@ class AutoRecordSession:
                     self.run_record_logic()
 
         except KeyboardInterrupt:
-            # Interupted, complete current recording
-            if self.is_recording:
-                self.stop_recording()
+            # Interupted, complete current recording below
+            pass
+        # Complete any in-progress recording before shutting down.
+        if self.is_recording:
+            self.stop_recording()
         self.cleanup_session()
+
+    def _request_shutdown(self, signum, frame) -> None:
+        """
+        SIGTERM handler: finish the current recording and exit cleanly.
+        """
+        self.shutdown_requested = True
+        logger.info("Shutdown requested; finishing the current recording")
 
     def start_recording(self) -> None:
         """

@@ -297,16 +297,16 @@ def service_active(unit: str = UNIT_NAME) -> bool:
     return result.returncode == 0
 
 
-def stop_service() -> None:
-    """Stop the recorder service, tolerating a missing or stopped unit."""
-    run_steps([_elevate("systemctl stop %s || true" % UNIT_NAME,
-                        os.geteuid() == 0)])
+def stop_service() -> Optional[str]:
+    """Stop the recorder service; returns the failing step, if any."""
+    return run_steps([_elevate("systemctl stop %s" % UNIT_NAME,
+                               os.geteuid() == 0)])
 
 
-def start_service() -> None:
-    """Start the recorder service."""
-    run_steps([_elevate("systemctl start %s" % UNIT_NAME,
-                        os.geteuid() == 0)])
+def start_service() -> Optional[str]:
+    """Start the recorder service; returns the failing step, if any."""
+    return run_steps([_elevate("systemctl start %s" % UNIT_NAME,
+                               os.geteuid() == 0)])
 
 
 def run_interactive_calibration() -> None:
@@ -320,12 +320,20 @@ def cmd_calibrate(args: argparse.Namespace) -> int:
     """Run interactive calibration with the service paused around it."""
     was_active = service_active()
     if was_active:
-        stop_service()
+        failed = stop_service()
+        if failed is not None:
+            print("Could not stop the service at: %s" % failed)
+            return 1
+    restart_failed = None
     try:
         run_interactive_calibration()
     finally:
         if was_active:
-            start_service()
+            restart_failed = start_service()
+    if restart_failed is not None:
+        print("Calibration finished, but the service could not be "
+              "restarted at: %s" % restart_failed)
+        return 1
     return 0
 
 
@@ -426,8 +434,13 @@ def cmd_mic(args: argparse.Namespace) -> int:
 
     if service_active():
         print("Restarting the %s service..." % UNIT_NAME)
-        stop_service()
-        start_service()
+        failed = stop_service()
+        if failed is None:
+            failed = start_service()
+        if failed is not None:
+            print("Saved the device, but restarting the service failed at: %s"
+                  % failed)
+            return 1
     return 0
 
 

@@ -239,6 +239,31 @@ class TestServiceControl(unittest.TestCase):
         self.assertEqual(order, ["calibrate"])
 
 
+    def test_calibrate_aborts_when_stop_fails(self):
+        order = []
+        with mock.patch("cli.service_active", return_value=True), \
+             mock.patch("cli.stop_service",
+                        return_value="systemctl stop auto_record"), \
+             mock.patch("cli.run_interactive_calibration",
+                        side_effect=lambda: order.append("calibrate")), \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(
+                cli.cmd_calibrate(cli.parse_args(["calibrate"])), 1)
+        self.assertEqual(order, [])
+        self.assertIn("stop", output.getvalue())
+
+    def test_calibrate_reports_restart_failure(self):
+        with mock.patch("cli.service_active", return_value=True), \
+             mock.patch("cli.stop_service", return_value=None), \
+             mock.patch("cli.start_service",
+                        return_value="systemctl start auto_record"), \
+             mock.patch("cli.run_interactive_calibration"), \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(
+                cli.cmd_calibrate(cli.parse_args(["calibrate"])), 1)
+        self.assertIn("restarted", output.getvalue())
+
+
 class TestInvalidThresholdIntegration(unittest.TestCase):
     def test_zero_threshold_loads_as_unset(self):
         with tempfile.TemporaryDirectory() as tmp:

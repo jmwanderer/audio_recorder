@@ -72,11 +72,13 @@ Check the service and the automatic calibration:
 
 ```
 systemctl status auto_record
-journalctl -u auto_record -f
+tail -f auto_record_log.txt
 ```
 
-The log shows the chosen input device and the auto-calibration line
-(`Baseline volume ...; noise threshold set to ...`) on first start.
+The log file (next to the scripts) shows the chosen input device and the
+auto-calibration line (`Baseline volume ...; noise threshold set to ...`) on
+first start. `journalctl -u auto_record` only carries stdout, which the
+service produces with `run --debug`.
 
 ## CLI Reference
 
@@ -313,7 +315,7 @@ the analysis scripts to run.
 After `python cli.py setup` on the Pi:
 
 1. `systemctl status auto_record` shows the service active.
-2. `journalctl -u auto_record` shows the input device and the
+2. `auto_record_log.txt` shows the input device and the
    auto-calibration threshold line.
 3. If the wrong device was chosen, run `python cli.py mic`.
 4. For finer threshold control, run `python cli.py calibrate`.

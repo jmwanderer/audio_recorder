@@ -60,5 +60,18 @@ class TestMeasureBaseline(unittest.TestCase):
         session.audio.terminate()
 
 
+@unittest.skipUnless(HAVE_PYAUDIO, "PyAudio not installed")
+class TestShutdownRequest(unittest.TestCase):
+    def test_sigterm_handler_sets_flag(self):
+        import auto_record
+        import settings
+
+        session = auto_record.AutoRecordSession(settings.merge_defaults({}))
+        self.assertFalse(session.shutdown_requested)
+        session._request_shutdown(None, None)
+        self.assertTrue(session.shutdown_requested)
+        session.audio.terminate()
+
+
 if __name__ == "__main__":
     unittest.main()

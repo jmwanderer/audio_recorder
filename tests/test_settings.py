@@ -82,6 +82,53 @@ class TestLoadSettings(unittest.TestCase):
             )
         self.assertEqual(result["noise_threshold"], 0.071)
 
+    def test_invalid_scalar_types_fall_back_to_defaults(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "settings.json")
+            with open(path, "w") as file:
+                json.dump({
+                    "rate": "8kHz",
+                    "channels": -2,
+                    "block_size": 0,
+                    "default_noise_threshold": "loud",
+                }, file)
+            with self.assertLogs("settings", level="WARNING"):
+                config = settings.load_settings(
+                    settings_file=path, data_dir=tmp)
+        self.assertEqual(config["rate"], 8000)
+        self.assertEqual(config["channels"], 2)
+        self.assertEqual(config["block_size"], 500)
+        self.assertEqual(config["default_noise_threshold"], 0.1)
+
+    def test_invalid_input_device_falls_back_to_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "settings.json")
+            with open(path, "w") as file:
+                json.dump({"input_device": "USB Mic"}, file)
+            with self.assertLogs("settings", level="WARNING"):
+                config = settings.load_settings(
+                    settings_file=path, data_dir=tmp)
+        self.assertIsNone(config["input_device"])
+
+    def test_legacy_adopted_once_then_consumed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            legacy = os.path.join(tmp, settings.LEGACY_CALIBRATION_FILE)
+            with open(legacy, "w") as file:
+                file.write("0.071")
+            path = os.path.join(tmp, "settings.json")
+            result = settings.load_settings(settings_file=path, data_dir=tmp)
+            self.assertEqual(result["noise_threshold"], 0.071)
+            # The adopted value is persisted immediately.
+            with open(path) as file:
+                self.assertEqual(json.load(file)["noise_threshold"], 0.071)
+            # The legacy source is consumed, never consulted again.
+            self.assertFalse(os.path.exists(legacy))
+            # Simulate a mic change: threshold reset to null.
+            with open(path, "w") as file:
+                json.dump({"noise_threshold": None}, file)
+            result = settings.load_settings(settings_file=path, data_dir=tmp)
+            self.assertIsNone(result["noise_threshold"])
+
     def test_legacy_ignored_when_threshold_present(self):
         with tempfile.TemporaryDirectory() as tmp:
             with open(
@@ -106,6 +153,14 @@ class TestSaveSettings(unittest.TestCase):
             with open(path) as file:
                 stored = json.load(file)
         self.assertEqual(stored["noise_threshold"], 0.07)
+
+    def test_save_fsyncs_file_and_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "settings.json")
+            config = settings.merge_defaults({})
+            with mock.patch("settings.os.fsync") as fsync:
+                settings.save_settings(config, settings_file=path)
+        self.assertGreaterEqual(fsync.call_count, 2)
 
     def test_save_is_atomic(self):
         with tempfile.TemporaryDirectory() as tmp:
