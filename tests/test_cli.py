@@ -1,8 +1,11 @@
 """Tests for cli.py: argument parsing, unit rendering, state logic."""
 
 import contextlib
+import getpass
 import io
+import json
 import os
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -143,6 +146,62 @@ class TestCmdRun(unittest.TestCase):
                 with mock.patch("cli.settings.DATA_DIR", tmp):
                     with contextlib.redirect_stdout(io.StringIO()):
                         self.assertEqual(cli.cmd_run(args), 1)
+
+
+class TestSetup(unittest.TestCase):
+    def test_aborts_without_pyaudio_and_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_path = os.path.join(tmp, "settings.json")
+            unit_path = os.path.join(tmp, cli.UNIT_FILENAME + ".tmp")
+            with mock.patch("cli.check_pyaudio", return_value="install"), \
+                 mock.patch("cli.settings.SETTINGS_FILE", settings_path), \
+                 mock.patch("cli.settings.BASE_DIR", tmp):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    self.assertEqual(
+                        cli.cmd_setup(cli.parse_args(["setup"])), 1)
+                self.assertIn("install", output.getvalue())
+            self.assertFalse(os.path.exists(settings_path))
+            self.assertFalse(os.path.exists(unit_path))
+
+    def test_creates_settings_only_when_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "settings.json")
+            with open(path, "w") as file:
+                file.write('{"rate": 16000}')
+            with mock.patch("cli.settings.SETTINGS_FILE", path):
+                self.assertFalse(cli.ensure_settings_json())
+            with open(path) as file:
+                self.assertEqual(file.read(), '{"rate": 16000}')
+
+            missing = os.path.join(tmp, "fresh.json")
+            with mock.patch("cli.settings.SETTINGS_FILE", missing), \
+                 mock.patch("cli.settings.DATA_DIR", tmp):
+                self.assertTrue(cli.ensure_settings_json())
+            with open(missing) as file:
+                self.assertEqual(json.load(file)["rate"], 8000)
+
+    def test_writes_rendered_unit_to_tmp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch("cli.settings.BASE_DIR", tmp):
+                path = cli.write_unit_file()
+                self.assertEqual(
+                    path, os.path.join(tmp, "auto_record.service.tmp"))
+                with open(path) as file:
+                    text = file.read()
+        self.assertIn("ExecStart=%s cli.py run" % sys.executable, text)
+        self.assertIn("User=%s" % getpass.getuser(), text)
+        self.assertIn("WorkingDirectory=%s" % tmp, text)
+
+
+class TestUninstall(unittest.TestCase):
+    def test_runs_uninstall_steps(self):
+        with mock.patch("cli.os.path.exists", return_value=False):
+            with mock.patch("cli.run_steps", return_value=None) as run_steps:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(
+                        cli.cmd_uninstall(cli.parse_args(["uninstall"])), 0)
+        self.assertTrue(run_steps.called)
 
 
 if __name__ == "__main__":

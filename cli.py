@@ -7,8 +7,10 @@ inside command functions so the CLI works without PyAudio.
 """
 
 import argparse
+import getpass
 import importlib
 import os
+import subprocess
 import sys
 from typing import List, Optional, Tuple
 
@@ -187,14 +189,103 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0
 
 
+def ensure_settings_json() -> bool:
+    """Create settings.json from defaults when missing; True if created."""
+    if os.path.isfile(settings.SETTINGS_FILE):
+        return False
+    config = settings.load_settings(
+        settings_file=settings.SETTINGS_FILE, data_dir=settings.DATA_DIR)
+    settings.save_settings(config, settings_file=settings.SETTINGS_FILE)
+    return True
+
+
+def write_unit_file() -> str:
+    """Render the unit for this interpreter, user and path; return temp path."""
+    text = build_unit_text(sys.executable, getpass.getuser(), settings.BASE_DIR)
+    path = os.path.join(settings.BASE_DIR, UNIT_FILENAME + ".tmp")
+    with open(path, "w") as file:
+        file.write(text)
+    return path
+
+
+def run_steps(steps: List[str]) -> Optional[str]:
+    """Run shell commands in order; return the first failing step or None."""
+    for step in steps:
+        result = subprocess.run(step, shell=True)
+        if result.returncode != 0:
+            return step
+    return None
+
+
+def count_input_devices() -> int:
+    """Count input-capable devices; PyAudio must already be importable."""
+    pyaudio = importlib.import_module("pyaudio")
+    audio = pyaudio.PyAudio()
+    try:
+        return sum(
+            1 for i in range(audio.get_device_count())
+            if audio.get_device_info_by_index(i)["maxInputChannels"] > 0)
+    finally:
+        audio.terminate()
+
+
 def cmd_setup(args: argparse.Namespace) -> int:
-    print("not implemented")
-    return 1
+    """Install settings and the systemd service, then start it."""
+    message = check_pyaudio()
+    if message is not None:
+        print(message)
+        return 1
+
+    if ensure_settings_json():
+        print("Created %s with defaults" % settings.SETTINGS_FILE)
+    else:
+        print("Keeping existing %s" % settings.SETTINGS_FILE)
+
+    unit_path = write_unit_file()
+    try:
+        steps = privileged_install_steps(
+            unit_path,
+            os.path.exists(LEGACY_UNIT_PATH),
+            os.geteuid() == 0,
+        )
+        failed = run_steps(steps)
+    finally:
+        try:
+            os.remove(unit_path)
+        except OSError:
+            pass
+    if failed is not None:
+        print("Setup failed at: %s" % failed)
+        return 1
+
+    config = settings.load_settings(
+        settings_file=settings.SETTINGS_FILE, data_dir=settings.DATA_DIR)
+    device = config.get("input_device")
+    device_name = device.get("name") if isinstance(device, dict) else None
+    print("Service %s installed and started." % UNIT_NAME)
+    print("Settings file: %s" % settings.SETTINGS_FILE)
+    print("Input device: %s" % (device_name or "system default"))
+
+    warning = mic_warning(count_input_devices())
+    if warning is not None:
+        print(warning)
+    return 0
 
 
 def cmd_uninstall(args: argparse.Namespace) -> int:
-    print("not implemented")
-    return 1
+    """Stop and remove the service, leaving data/ and settings.json."""
+    steps = privileged_uninstall_steps(
+        os.path.exists(os.path.join(UNIT_INSTALL_DIR, UNIT_FILENAME)),
+        os.path.exists(LEGACY_UNIT_PATH),
+        os.geteuid() == 0,
+    )
+    failed = run_steps(steps)
+    if failed is not None:
+        print("Uninstall failed at: %s" % failed)
+        return 1
+    print("Removed the %s service; data/ and settings.json were kept."
+          % UNIT_NAME)
+    return 0
 
 
 def cmd_calibrate(args: argparse.Namespace) -> int:
