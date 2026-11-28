@@ -8,8 +8,11 @@ inside command functions so the CLI works without PyAudio.
 
 import argparse
 import importlib
+import os
 import sys
 from typing import List, Optional, Tuple
+
+import settings
 
 UNIT_NAME = "auto_record"
 UNIT_FILENAME = "auto_record.service"
@@ -143,9 +146,45 @@ def privileged_uninstall_steps(etc_unit_exists: bool, legacy_unit_exists: bool,
     return [_elevate(command, as_root) for command in commands]
 
 
+def apply_record_state(data_dir: str, action: str) -> None:
+    """Create, remove, or leave the data/record enable marker."""
+    path = os.path.join(data_dir, settings.RECORD_ENABLED_FILE)
+    if action == "create":
+        os.makedirs(data_dir, exist_ok=True)
+        with open(path, "w"):
+            pass
+    elif action == "remove":
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+
+
 def cmd_run(args: argparse.Namespace) -> int:
-    print("not implemented")
-    return 1
+    """Start the recorder engine, preserving the web toggle state."""
+    message = check_pyaudio()
+    if message is not None:
+        print(message)
+        return 1
+
+    config = settings.load_settings()
+    record_file = os.path.join(settings.DATA_DIR, settings.RECORD_ENABLED_FILE)
+    action, consume = record_state_action(
+        args.enabled_flag,
+        bool(config.get("first_run")),
+        os.path.isfile(record_file),
+    )
+    apply_record_state(settings.DATA_DIR, action)
+    if consume:
+        config["first_run"] = False
+        settings.save_settings(config)
+
+    # Lazy import: the engine needs PyAudio, the rest of the CLI does not.
+    import auto_record
+    auto_record.configure_logging(args.debug)
+    session = auto_record.AutoRecordSession(config)
+    session.run()
+    return 0
 
 
 def cmd_setup(args: argparse.Namespace) -> int:

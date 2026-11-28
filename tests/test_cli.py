@@ -1,9 +1,14 @@
 """Tests for cli.py: argument parsing, unit rendering, state logic."""
 
+import contextlib
+import io
+import os
+import tempfile
 import unittest
 from unittest import mock
 
 import cli
+import settings
 
 
 class TestParseArgs(unittest.TestCase):
@@ -116,6 +121,28 @@ class TestInstallSteps(unittest.TestCase):
         self.assertIn("sudo systemctl daemon-reload", steps)
         self.assertFalse(
             any("/lib/systemd/system" in step for step in steps))
+
+
+class TestApplyRecordState(unittest.TestCase):
+    def test_apply_creates_and_removes_marker_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = os.path.join(tmp, settings.RECORD_ENABLED_FILE)
+            cli.apply_record_state(tmp, "create")
+            self.assertTrue(os.path.isfile(marker))
+            cli.apply_record_state(tmp, "none")
+            self.assertTrue(os.path.isfile(marker))
+            cli.apply_record_state(tmp, "remove")
+            self.assertFalse(os.path.isfile(marker))
+
+
+class TestCmdRun(unittest.TestCase):
+    def test_run_aborts_cleanly_without_pyaudio(self):
+        args = cli.parse_args(["run"])
+        with mock.patch("cli.check_pyaudio", return_value="install pyaudio"):
+            with tempfile.TemporaryDirectory() as tmp:
+                with mock.patch("cli.settings.DATA_DIR", tmp):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.assertEqual(cli.cmd_run(args), 1)
 
 
 if __name__ == "__main__":
