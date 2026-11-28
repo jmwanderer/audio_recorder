@@ -1,0 +1,185 @@
+"""Command line interface for the sound-activated audio recorder.
+
+Subcommands: run, setup, uninstall, calibrate, mic.
+
+Imports stdlib plus settings only; the recorder engine is imported lazily
+inside command functions so the CLI works without PyAudio.
+"""
+
+import argparse
+import importlib
+import sys
+from typing import List, Optional, Tuple
+
+UNIT_NAME = "auto_record"
+UNIT_FILENAME = "auto_record.service"
+UNIT_INSTALL_DIR = "/etc/systemd/system"
+LEGACY_UNIT_PATH = "/lib/systemd/system/auto_record.service"
+
+UNIT_TEMPLATE = """[Unit]
+Description=Audio Recorder Service
+After=sound.target
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=1
+User={user}
+WorkingDirectory={working_dir}
+ExecStart={executable} cli.py run
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    """Parse the command line into a namespace with a command attribute."""
+    parser = argparse.ArgumentParser(
+        prog="cli.py", description="Sound-activated audio recorder")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    run_parser = subparsers.add_parser(
+        "run", help="start the recorder engine (what systemd launches)")
+    run_parser.add_argument(
+        "--debug", action="store_true", help="log debug output to stdout")
+    state = run_parser.add_mutually_exclusive_group()
+    state.add_argument(
+        "--enabled", dest="enabled_flag", action="store_true", default=None,
+        help="force recording on")
+    state.add_argument(
+        "--disabled", dest="enabled_flag", action="store_false", default=None,
+        help="force recording off")
+
+    subparsers.add_parser(
+        "setup", help="install and enable the systemd service")
+    subparsers.add_parser(
+        "uninstall", help="remove the systemd service")
+    subparsers.add_parser(
+        "calibrate", help="run interactive calibration")
+    subparsers.add_parser(
+        "mic", help="choose the input device")
+    return parser.parse_args(argv)
+
+
+def build_unit_text(executable: str, user: str, working_dir: str) -> str:
+    """Render the systemd unit with the detected interpreter, user, and paths."""
+    return UNIT_TEMPLATE.format(
+        executable=executable, user=user, working_dir=working_dir)
+
+
+def record_state_action(enabled_flag: Optional[bool], first_run: bool,
+                        record_file_exists: bool) -> Tuple[str, bool]:
+    """Decide how `run` treats data/record; returns (action, consume_first_run).
+
+    Bare runs never touch an existing state file; only the first-ever start
+    creates it. Explicit flags always win.
+    """
+    if enabled_flag is True:
+        return ("create", True)
+    if enabled_flag is False:
+        return ("remove", True)
+    if first_run:
+        return ("create", True)
+    return ("none", False)
+
+
+def mic_warning(device_count: int) -> Optional[str]:
+    """Warn after setup when several inputs exist, naming the mic command."""
+    if device_count <= 1:
+        return None
+    return (
+        "Multiple input devices found (%d). If the recorder picks the wrong "
+        "microphone, choose one with: python3 cli.py mic" % device_count)
+
+
+def check_pyaudio() -> Optional[str]:
+    """Return None when PyAudio imports, else installation instructions."""
+    try:
+        importlib.import_module("pyaudio")
+    except ImportError:
+        return (
+            "PyAudio is not available, so the recorder cannot run.\n"
+            "Install the system PortAudio package first:\n"
+            "  Raspberry Pi OS: sudo apt install portaudio19-dev\n"
+            "  macOS:           brew install portaudio\n"
+            "Then install the Python dependencies:\n"
+            "  pip install -r requirements.txt")
+    return None
+
+
+def _elevate(command: str, as_root: bool) -> str:
+    return command if as_root else "sudo " + command
+
+
+def privileged_install_steps(unit_tmp_path: str, legacy_unit_exists: bool,
+                             as_root: bool) -> List[str]:
+    """Ordered shell commands that install and enable the recorder service."""
+    commands = [
+        "systemctl stop %s || true" % UNIT_NAME,
+    ]
+    if legacy_unit_exists:
+        commands.append("rm %s" % LEGACY_UNIT_PATH)
+    commands.extend([
+        "cp %s %s/%s" % (unit_tmp_path, UNIT_INSTALL_DIR, UNIT_FILENAME),
+        "systemctl daemon-reload",
+        "systemctl enable --now %s" % UNIT_NAME,
+    ])
+    return [_elevate(command, as_root) for command in commands]
+
+
+def privileged_uninstall_steps(etc_unit_exists: bool, legacy_unit_exists: bool,
+                               as_root: bool) -> List[str]:
+    """Ordered shell commands that stop and remove the recorder service."""
+    commands = [
+        "systemctl stop %s || true" % UNIT_NAME,
+        "systemctl disable %s || true" % UNIT_NAME,
+    ]
+    if etc_unit_exists:
+        commands.append("rm %s/%s" % (UNIT_INSTALL_DIR, UNIT_FILENAME))
+    if legacy_unit_exists:
+        commands.append("rm %s" % LEGACY_UNIT_PATH)
+    commands.append("systemctl daemon-reload")
+    return [_elevate(command, as_root) for command in commands]
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    print("not implemented")
+    return 1
+
+
+def cmd_setup(args: argparse.Namespace) -> int:
+    print("not implemented")
+    return 1
+
+
+def cmd_uninstall(args: argparse.Namespace) -> int:
+    print("not implemented")
+    return 1
+
+
+def cmd_calibrate(args: argparse.Namespace) -> int:
+    print("not implemented")
+    return 1
+
+
+def cmd_mic(args: argparse.Namespace) -> int:
+    print("not implemented")
+    return 1
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    """Dispatch to the requested subcommand."""
+    args = parse_args(argv)
+    handlers = {
+        "run": cmd_run,
+        "setup": cmd_setup,
+        "uninstall": cmd_uninstall,
+        "calibrate": cmd_calibrate,
+        "mic": cmd_mic,
+    }
+    return handlers[args.command](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
