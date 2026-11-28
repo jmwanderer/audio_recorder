@@ -29,5 +29,36 @@ class TestAudioDataBlock(unittest.TestCase):
         self.assertTrue(loud_block.is_noisy(0.1))
 
 
+@unittest.skipUnless(HAVE_PYAUDIO, "PyAudio not installed")
+class TestMeasureBaseline(unittest.TestCase):
+    class FakeStream:
+        def __init__(self, value):
+            self.value = value
+
+        def read(self, frames):
+            # 2 channels, 16-bit: frames * 2 samples * 2 bytes
+            count = frames * 2
+            return struct.pack("<%dh" % count, *([self.value] * count))
+
+    def make_session(self, value):
+        import auto_record
+        import settings
+
+        session = auto_record.AutoRecordSession(settings.merge_defaults({}))
+        session.in_stream = self.FakeStream(value)
+        return session
+
+    def test_silence_baseline_is_zero(self):
+        session = self.make_session(0)
+        self.assertEqual(session.measure_baseline(0.125), 0.0)
+        session.audio.terminate()
+
+    def test_loud_baseline_matches_volume(self):
+        session = self.make_session(16000)
+        self.assertAlmostEqual(
+            session.measure_baseline(0.125), 16000 / 32768.0, places=4)
+        session.audio.terminate()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -288,9 +288,45 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
     return 0
 
 
+def service_active(unit: str = UNIT_NAME) -> bool:
+    """Return True when systemd reports the unit as active."""
+    try:
+        result = subprocess.run(["systemctl", "is-active", "--quiet", unit])
+    except FileNotFoundError:
+        return False
+    return result.returncode == 0
+
+
+def stop_service() -> None:
+    """Stop the recorder service, tolerating a missing or stopped unit."""
+    run_steps([_elevate("systemctl stop %s || true" % UNIT_NAME,
+                        os.geteuid() == 0)])
+
+
+def start_service() -> None:
+    """Start the recorder service."""
+    run_steps([_elevate("systemctl start %s" % UNIT_NAME,
+                        os.geteuid() == 0)])
+
+
+def run_interactive_calibration() -> None:
+    """Run the engine's interactive calibration (needs PyAudio)."""
+    import auto_record
+    auto_record.configure_logging(False)
+    auto_record.AutoRecordSession().calibrate()
+
+
 def cmd_calibrate(args: argparse.Namespace) -> int:
-    print("not implemented")
-    return 1
+    """Run interactive calibration with the service paused around it."""
+    was_active = service_active()
+    if was_active:
+        stop_service()
+    try:
+        run_interactive_calibration()
+    finally:
+        if was_active:
+            start_service()
+    return 0
 
 
 def cmd_mic(args: argparse.Namespace) -> int:

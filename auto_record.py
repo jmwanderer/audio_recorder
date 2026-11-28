@@ -187,12 +187,47 @@ class AutoRecordSession:
             self.in_stream = None
         self.audio.terminate()
 
+    def measure_baseline(self, seconds: float = 2.0) -> float:
+        """
+        Return the mean block volume over the given number of seconds.
+        """
+        block_count = max(1, int(seconds * self.rate / self.block_size))
+        total = 0.0
+        for _ in range(block_count):
+            data = self.in_stream.read(self.block_size)
+            total += AudioDataBlock(data).volume
+        return total / block_count
+
+    def auto_calibrate(self) -> None:
+        """
+        Measure the room baseline and persist a derived noise threshold.
+
+        Used at recorder start when no threshold is stored, including the
+        restart that follows a microphone change.
+        """
+        logger.info("No noise threshold stored; running baseline calibration")
+        baseline = self.measure_baseline()
+        threshold = settings.auto_threshold(
+            baseline, self.config["default_noise_threshold"])
+        config = settings.load_settings(
+            settings_file=settings.SETTINGS_FILE, data_dir=settings.DATA_DIR)
+        config["noise_threshold"] = threshold
+        settings.save_settings(config, settings_file=settings.SETTINGS_FILE)
+        self.config["noise_threshold"] = threshold
+        self.noise_threshold = threshold
+        logger.info(
+            "Baseline volume %.6f; noise threshold set to %.6f",
+            baseline, threshold)
+
     def run(self) -> None:
         """
         Main loop for script.
         Runs listening and recording functions.
         """
         self.start_session()
+        if self.noise_threshold is None:
+            # First start or post-mic-change restart: derive a threshold.
+            self.auto_calibrate()
         try:
             while self.in_stream is not None:
                 # Read a block of audio

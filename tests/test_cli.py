@@ -204,5 +204,50 @@ class TestUninstall(unittest.TestCase):
         self.assertTrue(run_steps.called)
 
 
+class TestServiceControl(unittest.TestCase):
+    def test_inactive_when_systemctl_missing(self):
+        with mock.patch("cli.subprocess.run", side_effect=FileNotFoundError):
+            self.assertFalse(cli.service_active())
+
+    def test_calibrate_stops_and_restarts_only_when_active(self):
+        order = []
+
+        def record_steps(steps):
+            for step in steps:
+                order.append("stop" if "systemctl stop" in step else "start")
+            return None
+
+        def record_calibration():
+            order.append("calibrate")
+
+        args = cli.parse_args(["calibrate"])
+        with mock.patch("cli.service_active", return_value=True), \
+             mock.patch("cli.run_steps", side_effect=record_steps), \
+             mock.patch("cli.run_interactive_calibration",
+                        side_effect=record_calibration), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.cmd_calibrate(args), 0)
+        self.assertEqual(order, ["stop", "calibrate", "start"])
+
+        order.clear()
+        with mock.patch("cli.service_active", return_value=False), \
+             mock.patch("cli.run_steps", side_effect=record_steps), \
+             mock.patch("cli.run_interactive_calibration",
+                        side_effect=record_calibration), \
+             contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.cmd_calibrate(args), 0)
+        self.assertEqual(order, ["calibrate"])
+
+
+class TestInvalidThresholdIntegration(unittest.TestCase):
+    def test_zero_threshold_loads_as_unset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "settings.json")
+            with open(path, "w") as file:
+                json.dump({"noise_threshold": 0}, file)
+            config = settings.load_settings(settings_file=path, data_dir=tmp)
+        self.assertIsNone(config["noise_threshold"])
+
+
 if __name__ == "__main__":
     unittest.main()
